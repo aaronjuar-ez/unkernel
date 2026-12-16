@@ -4,7 +4,7 @@ import { Resolver } from "node:dns/promises";
 import { createServer } from "node:http";
 import { connect, isIP } from "node:net";
 import { WebSocketServer } from "ws";
-import { Budget, clientIP, publicIP } from "./policy.mjs";
+import { Budget, clientIP, publicIP, watchTCPIdle } from "./policy.mjs";
 
 const env = process.env;
 const csv = (value) => (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -181,10 +181,9 @@ function session(ws, peer) {
       const target = candidates.map(publicIP).find(Boolean);
       if (!target) return close(st, BLOCKED);
       const socket = st.socket = connect({ ...target, port, autoSelectFamily: false });
-      socket.setTimeout(60000, () => {
-        if (st.readTimer || st.sending) socket.setTimeout(60000);
-        else close(st, TIMEOUT);
-      });
+      watchTCPIdle(socket,
+        () => st.readTimer || st.sending || inbound.some((entry) => entry.uploadId === id),
+        () => close(st, TIMEOUT));
       socket.on("error", (err) => close(st, err.code === "ECONNREFUSED" ? REFUSED : NETWORK_ERROR));
       socket.on("end", () => close(st, CLOSED));
       socket.on("close", () => close(st, CLOSED));
@@ -251,7 +250,8 @@ function session(ws, peer) {
     if (!binary || packet.length < 5) return ws.close(1002);
     inboundBytes += packet.length;
     if (inboundBytes > windowSize * (maxDataPayload + 5)) return ws.terminate();
-    inbound.push({ packet, remaining: packet.length });
+    const uploadId = packet[0] === DATA ? packet.readUInt32LE(1) : 0;
+    inbound.push({ packet, remaining: packet.length, uploadId });
     if (!inboundTimer) drainInbound();
   });
 

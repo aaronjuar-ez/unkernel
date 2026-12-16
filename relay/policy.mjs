@@ -36,6 +36,15 @@ export function clientIP(request, trustAzureIngress) {
   return raw ? parseIP(raw)?.toString() ?? null : null;
 }
 
+export function watchTCPIdle(socket, isThrottled, onIdle) {
+  const timeout = 60000;
+  socket.setTimeout(timeout);
+  socket.on("timeout", () => {
+    if (isThrottled()) socket.setTimeout(timeout);
+    else onIdle();
+  });
+}
+
 export class Budget {
   constructor(rate, burst, now = () => performance.now()) {
     this.rate = rate;

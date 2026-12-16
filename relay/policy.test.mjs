@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
 import assert from "node:assert/strict";
+import { Socket } from "node:net";
 import test from "node:test";
-import { Budget, clientIP, publicIP } from "./policy.mjs";
+import { Budget, clientIP, publicIP, watchTCPIdle } from "./policy.mjs";
 
 test("egress rejects non-public, mapped private, and platform addresses", () => {
   for (const ip of [
@@ -36,4 +37,30 @@ test("a shared byte budget enforces the burst and refills at the configured rate
   now = 10_000;
   assert.equal(budget.take(201), false);
   assert.equal(budget.take(200), true);
+});
+
+test("a queued upload does not trigger a TCP idle close", (t) => {
+  const socket = new Socket();
+  t.after(() => socket.destroy());
+  const inbound = [{ uploadId: 1 }];
+  const idle = t.mock.fn();
+  const setTimeout = t.mock.method(socket, "setTimeout");
+  watchTCPIdle(socket, () => inbound.some((entry) => entry.uploadId === 1), idle);
+  socket.emit("timeout");
+  assert.equal(idle.mock.callCount(), 0);
+  assert.equal(setTimeout.mock.callCount(), 2);
+});
+
+test("an idle timeout still fires after multiple throttled timeouts", (t) => {
+  const socket = new Socket();
+  t.after(() => socket.destroy());
+  let throttled = true;
+  const idle = t.mock.fn();
+  watchTCPIdle(socket, () => throttled, idle);
+  socket.emit("timeout");
+  socket.emit("timeout");
+  assert.equal(idle.mock.callCount(), 0);
+  throttled = false;
+  socket.emit("timeout");
+  assert.equal(idle.mock.callCount(), 1);
 });
