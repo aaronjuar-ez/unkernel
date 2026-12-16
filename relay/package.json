@@ -1,0 +1,14 @@
+{
+  "name": "unkernel-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test policy.test.mjs",
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "ipaddr.js": "2.5.0",
+    "ws": "8.23.3"
+  }
+}

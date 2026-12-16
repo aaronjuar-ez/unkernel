@@ -625,8 +625,7 @@ deploying the page needs no kernel toolchain.
   loads must send CORP or be fetched with CORS (the wallpaper photos);
   WebSockets are exempt.
 - The guest network is Wisp, plus `fetch()` for the plain-HTTP hosts of
-  `DEFAULT_ROUTES` (config.ts: deb.debian.org through the page's CORS
-  mirror, apt.ladybird.org through its /ladybird, and mirror.unkernel.dev
+  `DEFAULT_ROUTES` (config.ts: apt.ladybird.org through its /ladybird, and mirror.unkernel.dev
   itself, whose other paths are asked before the upstreams: /github and
   /ollama (llama.cpp's and Ollama's release files, Ollama's registry) by
   the llama.cpp and Ollama apps' scripts, and /claude, /nodejs, /opencode,
@@ -641,10 +640,8 @@ deploying the page needs no kernel toolchain.
   which `net.ts` makes `DEFAULT_WISP_SERVERS`; a relative URL such as
   `/wisp/` is on the page's own origin, `ws:` or `wss:` as the page is
   `http:` or `https:`), or loaded with `?wisp=`, which overrides it.
-  Without `KW_WISP` the default is the project's server. Debian's route
-  (mirror.unkernel.dev/deb) answered another origin with
-  `Access-Control-Allow-Origin: *` (2026-11-28), so apt needs no build
-  setting of its own. A `ws://`
+  Without `KW_WISP` the default is the project's server. Debian's apt
+  requests to deb.debian.org go directly through Wisp. A `ws://`
   server is blocked as mixed content on an `https://` page.
 - Tailscale (`?tailscale=1`, off by default; Settings, Network;
   `tailscale.ts`, described at its top): the network becomes a spec with
