@@ -74,6 +74,7 @@ server.on("upgrade", (req, socket, head) => {
 const live = new WeakSet();
 setInterval(() => {
   for (const ws of wss.clients) {
+    if (ws.isPaused) continue;
     if (!live.delete(ws)) ws.terminate();
     else ws.ping();
   }
@@ -86,23 +87,26 @@ setInterval(() => {
 function session(ws, peer) {
   const streams = new Map();
   const credit = Buffer.alloc(4);
+  const inbound = [];
+  let inboundBytes = 0, inboundTimer;
   credit.writeUInt32LE(windowSize);
   live.add(ws);
   ws.on("pong", () => live.add(ws));
   ws.on("error", () => ws.terminate());
   ws.on("close", () => {
+    clearTimeout(inboundTimer);
     for (const st of streams.values()) close(st);
     if (--peer.connections === 0) peer.idleSince = Date.now();
   });
 
-  function send(type, id, payload) {
+  function send(type, id, payload, callback) {
     if (ws.readyState !== ws.OPEN) return;
     if (ws.bufferedAmount > 1024 * 1024) return ws.terminate();
     const packet = Buffer.allocUnsafe(5 + payload.length);
     packet.writeUInt8(type);
     packet.writeUInt32LE(id, 1);
     payload.copy(packet, 5);
-    ws.send(packet);
+    ws.send(packet, callback);
   }
 
   function close(st, reason) {
@@ -110,6 +114,7 @@ function session(ws, peer) {
     streams.delete(st.id);
     totalStreams--;
     peer.streams--;
+    clearTimeout(st.readTimer);
     st.resolver?.cancel();
     st.socket?.destroy();
     if (reason) send(CLOSE, st.id, Buffer.from([reason]));
@@ -122,6 +127,27 @@ function session(ws, peer) {
         st.credit = windowSize;
         send(CONTINUE, st.id, credit);
       }
+    });
+  }
+
+  function read(st) {
+    if (st.sending || st.readTimer || ws.readyState !== ws.OPEN || streams.get(st.id) !== st) return;
+    const size = Math.min(st.socket.readableLength, maxDataPayload, peer.budget.burst);
+    if (!size) return void st.socket.read(0);
+    function retry(ms) {
+      st.readTimer = setTimeout(() => {
+        st.readTimer = undefined;
+        read(st);
+      }, ms);
+    }
+    if (ws.bufferedAmount > 512 * 1024) return retry(20);
+    if (!peer.budget.take(size)) return retry(peer.budget.retryIn(size));
+    const chunk = st.socket.read(size);
+    st.sending = true;
+    send(DATA, st.id, chunk, (err) => {
+      if (err) return ws.terminate();
+      st.sending = false;
+      read(st);
     });
   }
 
@@ -155,23 +181,21 @@ function session(ws, peer) {
       const target = candidates.map(publicIP).find(Boolean);
       if (!target) return close(st, BLOCKED);
       const socket = st.socket = connect({ ...target, port, autoSelectFamily: false });
-      socket.setTimeout(60000, () => close(st, TIMEOUT));
+      socket.setTimeout(60000, () => {
+        if (st.readTimer || st.sending) socket.setTimeout(60000);
+        else close(st, TIMEOUT);
+      });
       socket.on("error", (err) => close(st, err.code === "ECONNREFUSED" ? REFUSED : NETWORK_ERROR));
       socket.on("end", () => close(st, CLOSED));
       socket.on("close", () => close(st, CLOSED));
-      socket.on("data", (chunk) => {
-        if (!peer.budget.take(chunk.length)) return close(st, THROTTLED);
-        send(DATA, id, chunk);
-      });
+      socket.on("readable", () => read(st));
       for (const chunk of st.queue.splice(0)) write(st, chunk);
     } catch {
       close(st, UNREACHABLE);
     }
   }
 
-  ws.on("message", (packet, binary) => {
-    if (!binary || packet.length < 5) return ws.close(1002);
-    if (!peer.budget.take(packet.length)) return ws.close(1008);
+  function onPacket(packet) {
     const id = packet.readUInt32LE(1);
     const st = streams.get(id);
     const payload = packet.subarray(5);
@@ -195,6 +219,40 @@ function session(ws, peer) {
       default:
         ws.close(1002);
     }
+  }
+
+  function drainInbound() {
+    if (ws.readyState !== ws.OPEN) return;
+    while (inbound.length) {
+      const entry = inbound[0];
+      const size = Math.min(entry.remaining, peer.budget.burst);
+      if (!peer.budget.take(size)) {
+        ws.pause();
+        inboundTimer = setTimeout(() => {
+          inboundTimer = undefined;
+          drainInbound();
+        }, peer.budget.retryIn(size));
+        return;
+      }
+      entry.remaining -= size;
+      if (entry.remaining) continue;
+      inbound.shift();
+      inboundBytes -= entry.packet.length;
+      onPacket(entry.packet);
+      if (ws.readyState !== ws.OPEN) return;
+    }
+    if (ws.isPaused) {
+      live.add(ws);
+      ws.resume();
+    }
+  }
+
+  ws.on("message", (packet, binary) => {
+    if (!binary || packet.length < 5) return ws.close(1002);
+    inboundBytes += packet.length;
+    if (inboundBytes > windowSize * (maxDataPayload + 5)) return ws.terminate();
+    inbound.push({ packet, remaining: packet.length });
+    if (!inboundTimer) drainInbound();
   });
 
   send(CONTINUE, 0, credit);

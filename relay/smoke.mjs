@@ -79,4 +79,8 @@ test("fetch http://example.com through Wisp", async () => {
   assert.equal(result.reason, 0x02, `Wisp CLOSE reason 0x${result.reason.toString(16)}`);
   assert.match(result.body, /^HTTP\/1\.[01] 200\b/);
   assert.match(result.body, /<title>Example Domain<\/title>/i);
+  if (process.env.SMOKE_BYTE_BURST) {
+    assert.ok(Buffer.byteLength(result.body) > Number(process.env.SMOKE_BYTE_BURST), "response should exceed one burst");
+    assert.match(result.body, /<\/html>/i);
+  }
 });

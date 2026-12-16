@@ -31,6 +31,7 @@ test("a shared byte budget enforces the burst and refills at the configured rate
   assert.equal(budget.take(200), true);
   now = 100;
   assert.equal(budget.take(11), false);
+  assert.equal(budget.retryIn(11), 10);
   assert.equal(budget.take(10), true);
   now = 10_000;
   assert.equal(budget.take(201), false);

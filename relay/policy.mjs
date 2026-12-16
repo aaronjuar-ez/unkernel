@@ -52,4 +52,8 @@ export class Budget {
     this.tokens -= bytes;
     return true;
   }
+
+  retryIn(bytes) {
+    return Math.max(1, Math.ceil((bytes - this.tokens) * 1000 / this.rate));
+  }
 }
