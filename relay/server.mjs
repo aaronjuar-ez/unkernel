@@ -48,6 +48,7 @@ const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, (r
 const wss = new WebSocketServer({ noServer: true, maxPayload: maxDataPayload + 5, perMessageDeflate: false });
 
 function reject(socket, status) {
+  socket.once("error", () => socket.destroy());
   socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
 }
 
