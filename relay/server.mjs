@@ -4,7 +4,7 @@ import { Resolver } from "node:dns/promises";
 import { createServer } from "node:http";
 import { connect, isIP } from "node:net";
 import { WebSocketServer } from "ws";
-import { Budget, clientIP, publicIP, watchTCPIdle } from "./policy.mjs";
+import { Budget, clientIP, createEgressPolicy, watchTCPIdle } from "./policy.mjs";
 
 const env = process.env;
 const csv = (value) => (value ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -30,6 +30,12 @@ const streamLimit = limit("MAX_STREAMS_PER_IP", "32", 128);
 const byteRate = limit("BYTES_PER_SECOND_PER_IP", "2097152");
 const byteBurst = limit("BURST_BYTES_PER_IP", "33554432");
 const trustAzureIngress = env.TRUST_AZURE_INGRESS === "1";
+const trustCloudflareIngress = env.TRUST_CLOUDFLARE_INGRESS === "1";
+if (trustAzureIngress && trustCloudflareIngress) {
+  throw new Error("TRUST_AZURE_INGRESS and TRUST_CLOUDFLARE_INGRESS are mutually exclusive");
+}
+const blockSelfPublicIP = env.BLOCK_SELF_PUBLIC_IP === "1";
+const egress = createEgressPolicy({ blockedCIDRs: csv(env.BLOCKED_CIDRS), blockSelfPublicIP });
 const peers = new Map();
 const maxDataPayload = 64 * 1024;
 const windowSize = 4;
@@ -40,7 +46,8 @@ const REFUSED = 0x44, TIMEOUT = 0x47, BLOCKED = 0x48, THROTTLED = 0x49;
 
 const server = createServer({ requestTimeout: 10000, headersTimeout: 10000 }, (req, res) => {
   if (req.method === "GET" && req.url === "/healthz") {
-    res.writeHead(200, { "Content-Type": "text/plain" }).end("ok\n");
+    const ready = egress.ready();
+    res.writeHead(ready ? 200 : 503, { "Content-Type": "text/plain" }).end(ready ? "ok\n" : "public IP unavailable\n");
   } else {
     res.writeHead(404).end();
   }
@@ -55,7 +62,7 @@ function reject(socket, status) {
 server.on("upgrade", (req, socket, head) => {
   if (req.url !== "/") return reject(socket, "404 Not Found");
   if (!origins.has(req.headers.origin)) return reject(socket, "403 Forbidden");
-  const ip = clientIP(req, trustAzureIngress);
+  const ip = clientIP(req, trustAzureIngress, trustCloudflareIngress);
   if (!ip) return reject(socket, "403 Forbidden");
   let peer = peers.get(ip);
   if (wss.clients.size >= 128 || (peer ? peer.connections >= peerLimit : peers.size >= 4096)) {
@@ -178,7 +185,7 @@ function session(ws, peer) {
       }
       if (streams.get(id) !== st) return;
       if (!candidates.length) return close(st, UNREACHABLE);
-      const target = candidates.map(publicIP).find(Boolean);
+      const target = candidates.map(egress.target).find(Boolean);
       if (!target) return close(st, BLOCKED);
       const socket = st.socket = connect({ ...target, port, autoSelectFamily: false });
       watchTCPIdle(socket,
@@ -258,4 +265,8 @@ function session(ws, peer) {
   send(CONTINUE, 0, credit);
 }
 
+if (blockSelfPublicIP) {
+  void egress.refresh();
+  setInterval(() => void egress.refresh(), 10 * 60 * 1000).unref();
+}
 server.listen(port, "0.0.0.0", () => console.log(`Wisp relay listening on port ${port}`));

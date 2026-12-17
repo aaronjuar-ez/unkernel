@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (C) 2026 unkernel contributors
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { Socket } from "node:net";
 import test from "node:test";
-import { Budget, clientIP, publicIP, watchTCPIdle } from "./policy.mjs";
+import { fileURLToPath } from "node:url";
+import { Budget, clientIP, createEgressPolicy, publicIP, watchTCPIdle } from "./policy.mjs";
 
 test("egress rejects non-public, mapped private, and platform addresses", () => {
   for (const ip of [
@@ -23,6 +25,74 @@ test("only trust the immediate peer or the value appended by Azure ingress", () 
   assert.equal(clientIP(request, false), "10.0.0.1");
   assert.equal(clientIP(request, true), "198.51.100.2");
   assert.equal(clientIP({ ...request, headers: {} }, true), null);
+});
+
+test("Cloudflare ingress requires exactly one valid CF-Connecting-IP", () => {
+  const request = {
+    socket: { remoteAddress: "10.0.0.1" },
+    headers: { "cf-connecting-ip": "::ffff:203.0.113.1", "x-forwarded-for": "198.51.100.2" },
+  };
+  assert.equal(clientIP(request, false, true), "203.0.113.1");
+  assert.equal(clientIP(request, false), "10.0.0.1");
+  assert.equal(clientIP(request, true), "198.51.100.2");
+  for (const raw of [undefined, "", "invalid", "fe80::1%eth0", "1.1.1.1, 8.8.8.8", ["1.1.1.1", "8.8.8.8"]]) {
+    request.headers["cf-connecting-ip"] = raw;
+    assert.equal(clientIP(request, false, true), null);
+  }
+});
+
+test("the relay refuses to trust Azure and Cloudflare ingress together", () => {
+  const server = fileURLToPath(new URL("./server.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [server], {
+    env: { ...process.env, TRUST_AZURE_INGRESS: "1", TRUST_CLOUDFLARE_INGRESS: "1" },
+    encoding: "utf8",
+    timeout: 5000,
+  });
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /mutually exclusive/);
+});
+
+test("egress also rejects configured IPv4, IPv6, and mapped CIDRs", () => {
+  const egress = createEgressPolicy({ blockedCIDRs: ["8.8.8.0/24", "2606:4700:1::/48", "::ffff:9.9.9.0/120"] });
+  assert.equal(egress.ready(), true);
+  for (const ip of ["8.8.8.8", "::ffff:8.8.8.8", "2606:4700:1::42", "9.9.9.9", "192.168.0.1"]) {
+    assert.equal(egress.target(ip), null, ip);
+  }
+  assert.deepEqual(egress.target("1.1.1.1"), { host: "1.1.1.1", family: 4 });
+  assert.throws(() => createEgressPolicy({ blockedCIDRs: ["8.8.8.8"] }));
+});
+
+test("self-IP detection gates each address family and refreshes the blocked address", async () => {
+  const ownIP = { 4: "8.8.8.8", 6: "invalid" };
+  const egress = createEgressPolicy({
+    blockSelfPublicIP: true,
+    detect: async (family) => {
+      if (ownIP[family] === null) throw new Error("lookup failed");
+      return ownIP[family];
+    },
+  });
+  assert.equal(egress.ready(), false);
+  assert.equal(egress.target("1.1.1.1"), null);
+  await egress.refresh();
+  assert.equal(egress.ready(), true);
+  assert.equal(egress.target("::ffff:8.8.8.8"), null);
+  assert.deepEqual(egress.target("1.1.1.1"), { host: "1.1.1.1", family: 4 });
+  assert.equal(egress.target("2606:4700::1111"), null);
+
+  ownIP[4] = "9.9.9.9";
+  ownIP[6] = "2606:4700:0:0::1111";
+  await egress.refresh();
+  assert.equal(egress.target("9.9.9.9"), null);
+  assert.deepEqual(egress.target("8.8.8.8"), { host: "8.8.8.8", family: 4 });
+  assert.equal(egress.target("2606:4700::1111"), null);
+  assert.deepEqual(egress.target("2606:4700::1001"), { host: "2606:4700::1001", family: 6 });
+
+  ownIP[4] = "2606:4700::1111";
+  ownIP[6] = null;
+  await egress.refresh();
+  assert.equal(egress.ready(), false);
+  assert.equal(egress.target("1.1.1.1"), null);
+  assert.equal(egress.target("2606:4700::1001"), null);
 });
 
 test("a shared byte budget enforces the burst and refills at the configured rate", () => {

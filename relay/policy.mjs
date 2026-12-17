@@ -29,11 +29,61 @@ export function publicIP(value) {
   return { host: ip.toString(), family: 6 };
 }
 
-export function clientIP(request, trustAzureIngress) {
-  const raw = trustAzureIngress
+export function clientIP(request, trustAzureIngress, trustCloudflareIngress = false) {
+  const raw = trustCloudflareIngress
+    ? request.headers["cf-connecting-ip"]
+    : trustAzureIngress
     ? request.headers["x-forwarded-for"]?.split(",").at(-1)?.trim()
     : request.socket.remoteAddress;
-  return raw ? parseIP(raw)?.toString() ?? null : null;
+  return typeof raw === "string" ? parseIP(raw)?.toString() ?? null : null;
+}
+
+async function detectPublicIP(family) {
+  const host = family === 4 ? "1.1.1.1" : "[2606:4700:4700::1111]";
+  const response = await fetch(`https://${host}/cdn-cgi/trace`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) return null;
+  return (await response.text()).match(/^ip=(\S+)$/m)?.[1] ?? null;
+}
+
+export function createEgressPolicy({ blockedCIDRs = [], blockSelfPublicIP = false, detect = detectPublicIP } = {}) {
+  const blocked = blockedCIDRs.map((cidr) => {
+    const [address] = cidr.split("/");
+    if (isIP(address) && !address.includes("%")) {
+      const [ip, bits] = ipaddr.parseCIDR(cidr);
+      if (ip.kind() !== "ipv6" || !ip.isIPv4MappedAddress()) return [ip, bits];
+      if (bits >= 96) return [ip.toIPv4Address(), bits - 96];
+    }
+    throw new Error(`Invalid BLOCKED_CIDRS entry: ${cidr}`);
+  });
+  const self = new Map();
+  return {
+    async refresh() {
+      if (!blockSelfPublicIP) return;
+      await Promise.all([4, 6].map(async (family) => {
+        let ip;
+        try {
+          ip = publicIP(await detect(family));
+        } catch {
+          // Leave this address family blocked until it can be verified.
+        }
+        if (ip?.family === family) self.set(family, ip.host);
+        else self.delete(family);
+      }));
+    },
+    ready() {
+      return !blockSelfPublicIP || self.size > 0;
+    },
+    target(value) {
+      const target = publicIP(value);
+      if (!target) return null;
+      if (blockSelfPublicIP && (!self.has(target.family) || self.get(target.family) === target.host)) return null;
+      const ip = ipaddr.parse(target.host);
+      return blocked.some((cidr) => ip.kind() === cidr[0].kind() && ip.match(cidr)) ? null : target;
+    },
+  };
 }
 
 export function watchTCPIdle(socket, isThrottled, onIdle) {
